@@ -142,11 +142,16 @@ export class VeraGameAdapter {
       modeCtl.__veraNetworkHooks = true;
     }
     const manager = game.botMgr;
-    if (manager && !manager.__veraNetworkSetup) {
+    // Engine round transitions can replace botMgr.setup while retaining the
+    // manager object. Re-wrap whenever our exact hook is no longer installed.
+    if (manager && manager.setup !== manager.__veraNetworkSetupFn) {
       this.originalSetup = manager.setup;
       const adapter = this;
-      manager.setup = function veraNetworkSetup() {
-        const result = adapter.originalSetup.apply(this, arguments);
+      const originalSetup = this.originalSetup;
+      const wrappedSetup = function veraNetworkSetup() {
+        const result = typeof originalSetup === 'function'
+          ? originalSetup.apply(this, arguments)
+          : undefined;
         const template = this.bots && this.bots[0];
         if (template) {
           adapter.botConstructor = template.constructor;
@@ -155,7 +160,10 @@ export class VeraGameAdapter {
         if (adapter.active) adapter.claimRemoteSlots();
         return result;
       };
+      manager.setup = wrappedSetup;
       manager.__veraNetworkSetup = true;
+      manager.__veraNetworkSetupFn = wrappedSetup;
+      this.diagnostic('bot-manager-hook-installed', { botCount: manager.bots && manager.bots.length || 0 });
     }
     if (!game.__veraNetworkMeleeHook && typeof game.playerMelee === 'function') {
       this.originalPlayerMelee = game.playerMelee;
@@ -287,6 +295,48 @@ export class VeraGameAdapter {
     manager.bots.splice(0, manager.bots.length, ...kept);
   }
 
+  bindRemoteControl(remote, slot, botTeam) {
+    if (!remote) return null;
+    const normalizedSlot = Number(slot);
+    let original = this.remoteOriginals.get(normalizedSlot);
+    if (!original) {
+      original = remote.__veraNetworkOriginal || {
+        update: remote.update,
+        spawn: remote.spawn,
+        die: remote.die,
+        body: remote._updateCS2Body
+      };
+      this.remoteOriginals.set(normalizedSlot, original);
+    }
+    // Reassert network ownership if a round reset/respawn has restored the
+    // engine's ordinary AI update or spawn methods on this entity.
+    if (remote.update !== remote.__veraNetworkUpdate) {
+      const adapter = this;
+      remote.update = function veraRemoteUpdate(delta) {
+        return adapter.updateRemoteEntity(this, delta);
+      };
+      remote.__veraNetworkUpdate = remote.update;
+      this.diagnostic('remote-control-hook-restored', { slot: normalizedSlot, hook: 'update' });
+    }
+    if (remote.spawn !== remote.__veraNetworkSpawn) {
+      const adapter = this;
+      remote.spawn = function veraRemoteSpawn() {
+        return adapter.spawnRemoteEntity(this);
+      };
+      remote.__veraNetworkSpawn = remote.spawn;
+      this.diagnostic('remote-control-hook-restored', { slot: normalizedSlot, hook: 'spawn' });
+    }
+    remote.__veraNetworkOriginal = original;
+    remote.__veraRemoteSlot = normalizedSlot;
+    remote.__veraTeam = botTeam;
+    remote.__veraModelTeam = botTeam;
+    remote.__veraRemote = true;
+    remote.__veraRemotePlayer = true;
+    remote.team = botTeam;
+    remote.name = this.remoteNames.get(normalizedSlot) || remote.name || `Player ${normalizedSlot}`;
+    return remote;
+  }
+
   claimRemoteSlot(slot = 1, remoteTeam = '') {
     const manager = this.game && this.game.botMgr;
     if (!manager) {
@@ -321,13 +371,15 @@ export class VeraGameAdapter {
             nextTeam: botTeam
           });
         } else {
-          existing.__veraTeam = botTeam;
-          existing.team = botTeam;
-          existing.name = this.remoteNames.get(normalizedSlot) || `Player ${normalizedSlot}`;
+          this.bindRemoteControl(existing, normalizedSlot, botTeam);
           this.remoteTeam = botTeam;
           return existing;
         }
       } else {
+        // A manager rebuild detached the previous network entity. Remove its
+        // orphaned model before binding the replacement from the new bot list.
+        try { if (existing.cs2Agent && existing.cs2Agent.root && this.game.scene) this.game.scene.remove(existing.cs2Agent.root); } catch (error) {}
+        try { if (existing.shadow && this.game.scene) this.game.scene.remove(existing.shadow); } catch (error) {}
         this.remotes.delete(normalizedSlot);
         this.remoteOriginals.delete(normalizedSlot);
         if (this.remote === existing) {
@@ -395,20 +447,10 @@ export class VeraGameAdapter {
     this.remotes.set(normalizedSlot, candidate);
     this.remote = this.remotes.get(1) || candidate;
     this.remoteTeam = botTeam;
-    candidate.__veraRemoteSlot = normalizedSlot;
-    candidate.__veraTeam = botTeam;
-    candidate.__veraModelTeam = botTeam;
-    candidate.team = botTeam;
-    candidate.__veraRemote = true;
     // Keep the engine's bot/entity damage path for this slot. Marking it as
     // `isPlayer` would make the existing kill handler drop the local player's
     // inventory when a remote client dies.
-    candidate.__veraRemotePlayer = true;
-    candidate.name = this.remoteNames.get(normalizedSlot) || `Player ${normalizedSlot}`;
-    const adapter = this;
-    candidate.update = function veraRemoteUpdate(delta) { adapter.updateRemoteEntity(this, delta); };
-    candidate.spawn = function veraRemoteSpawn() { return adapter.spawnRemoteEntity(this); };
-    candidate.__veraNetworkOriginal = original;
+    this.bindRemoteControl(candidate, normalizedSlot, botTeam);
     if (created && typeof original.spawn === 'function') this.spawnRemoteEntity(candidate);
     return candidate;
   }
@@ -497,6 +539,7 @@ export class VeraGameAdapter {
         // hidden after a death/respawn transition. The adapter frame loop runs
         // independently of bot AI updates, so repair visibility here as well.
         const remote = this.remotes.get(slot);
+        if (remote) this.bindRemoteControl(remote, slot, this.remotePlayers.get(slot) || remote.__veraTeam || remote.team);
         const root = remote && remote.cs2Agent && remote.cs2Agent.root;
         if (remote && remote.alive && root && !root.visible) {
           root.visible = true;
@@ -961,6 +1004,7 @@ export class VeraGameAdapter {
     if (manager && manager.__veraNetworkSetup && this.originalSetup) {
       manager.setup = this.originalSetup;
       delete manager.__veraNetworkSetup;
+      delete manager.__veraNetworkSetupFn;
     }
     if (this.game && this.game.__veraNetworkFireHook && this.originalFireBullet) {
       this.game.fireBullet = this.originalFireBullet;
